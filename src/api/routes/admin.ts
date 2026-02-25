@@ -62,4 +62,14 @@ admin.get('/admin/metrics', async (c) => {
   });
 });
 
+/** GET /admin/deepspeed — DeepSpeed optimization stats */
+admin.get('/admin/deepspeed', async (c) => {
+  const orchestrator = c.get('orchestrator');
+
+  return c.json({
+    success: true,
+    data: orchestrator.getDeepSpeedStats(),
+  });
+});
+
 export { admin as adminRoutes };

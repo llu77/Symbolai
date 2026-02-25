@@ -26,6 +26,10 @@ import type { StreamEvent } from '../llm/streaming';
 import { logger } from '../lib/logger';
 import { withTimeout } from '../lib/timeout';
 import { estimateTokens } from '../lib/utils';
+import {
+  MoERouter, ZeROMemoryOptimizer, DataEfficiencyModule,
+  SparseContextManager, AdaptivePrecisionSelector, CommunicationCompressor,
+} from '../deepspeed';
 
 /** إعدادات Orchestrator */
 interface OrchestratorConfig {
@@ -36,6 +40,8 @@ interface OrchestratorConfig {
   enableThinking: boolean;
   enableProactive: boolean;
   enableLearning: boolean;
+  /** تفعيل تحسينات DeepSpeed */
+  enableDeepSpeed: boolean;
 }
 
 const DEFAULT_CONFIG: OrchestratorConfig = {
@@ -46,6 +52,7 @@ const DEFAULT_CONFIG: OrchestratorConfig = {
   enableThinking: true,
   enableProactive: true,
   enableLearning: true,
+  enableDeepSpeed: true,
 };
 
 /** طلب المحادثة */
@@ -83,6 +90,14 @@ export class Orchestrator {
   private config: OrchestratorConfig;
   private intentRouter: IntentRouter;
 
+  // ── DeepSpeed Modules ──
+  private moeRouter: MoERouter;
+  private zeroMemory: ZeROMemoryOptimizer;
+  private dataEfficiency: DataEfficiencyModule;
+  private sparseContext: SparseContextManager;
+  private adaptivePrecision: AdaptivePrecisionSelector;
+  private compressor: CommunicationCompressor;
+
   constructor(
     private persona: PersonaEngine,
     private llm: LLMManager,
@@ -99,6 +114,16 @@ export class Orchestrator {
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config };
     this.intentRouter = new IntentRouter(this.llm);
+
+    // DeepSpeed initialization
+    this.moeRouter = new MoERouter();
+    this.zeroMemory = new ZeROMemoryOptimizer();
+    this.dataEfficiency = new DataEfficiencyModule();
+    this.sparseContext = new SparseContextManager();
+    this.adaptivePrecision = new AdaptivePrecisionSelector();
+    this.compressor = new CommunicationCompressor();
+
+    logger.info('DeepSpeed modules initialized — MoE, ZeRO, DataEfficiency, Sparse, MoQ, Compression');
   }
 
   /**
@@ -144,6 +169,68 @@ export class Orchestrator {
 
       log.info({ intent: intent.type, complexity: intent.complexity }, 'Intent classified');
 
+      // ── DeepSpeed: MoE Expert Routing ──
+      let moeResult;
+      if (this.config.enableDeepSpeed) {
+        moeResult = this.moeRouter.route(request.message, {
+          conversationLength: contextWindow?.recentMessages?.length,
+        });
+        log.info({
+          expert: moeResult.primaryExpert.id,
+          gateScore: moeResult.gateScore.toFixed(3),
+        }, 'MoE expert routed');
+      }
+
+      // ── DeepSpeed: Adaptive Precision (MoQ) ──
+      let precisionDecision;
+      if (this.config.enableDeepSpeed) {
+        precisionDecision = this.adaptivePrecision.selectPrecision(request.message);
+        log.info({
+          precision: precisionDecision.level,
+          eigenvalue: precisionDecision.eigenvalue.toFixed(3),
+          model: precisionDecision.profile.modelKey,
+        }, 'MoQ precision selected');
+      }
+
+      // ── DeepSpeed: Sparse Context for long conversations ──
+      if (this.config.enableDeepSpeed && contextWindow?.recentMessages &&
+          contextWindow.recentMessages.length > 8) {
+        const sparseResult = this.sparseContext.applySparseAttention(
+          contextWindow.recentMessages, 3000
+        );
+        contextWindow = {
+          ...contextWindow,
+          recentMessages: sparseResult.selectedMessages,
+          totalTokens: sparseResult.sparseTokens,
+        };
+        log.info({
+          sparsity: (sparseResult.sparsityRatio * 100).toFixed(1) + '%',
+          selected: sparseResult.selectedMessages.length,
+          patterns: sparseResult.patternsUsed,
+        }, 'Sparse context applied');
+      }
+
+      // ── DeepSpeed: ZeRO Memory Optimization ──
+      if (this.config.enableDeepSpeed && contextWindow) {
+        const optimized = this.zeroMemory.optimizeContext(
+          contextWindow.recentMessages || [],
+          contextWindow.relevantMemories || [],
+          request.message,
+        );
+        contextWindow = {
+          ...contextWindow,
+          recentMessages: optimized.messages,
+          relevantMemories: optimized.memories,
+          totalTokens: optimized.totalTokens,
+        };
+        if (optimized.compressionRatio < 0.9) {
+          log.info({
+            compression: (optimized.compressionRatio * 100).toFixed(1) + '%',
+            layers: optimized.layersUsed,
+          }, 'ZeRO memory optimized');
+        }
+      }
+
       // 1c. حساب ميزانية التوكنز
       const budget = new TokenBudget(this.config.maxTotalTokens);
       budget.allocate('system_prompt', 800);
@@ -181,14 +268,40 @@ export class Orchestrator {
         request.message, contextWindow, gatherResults, intent
       );
 
-      // 3d. اختيار النموذج
-      const modelKey = intent.complexity === 'simple' ? 'claude-haiku' : 'claude-sonnet';
+      // 3d. اختيار النموذج — DeepSpeed MoQ + MoE
+      let modelKey: string;
+      let thinkingBudget: number;
+      let outputBudget: number;
 
-      // 3e. حساب ميزانية الإخراج
-      const remainingBudget = budget.remaining();
-      const thinkingBudget = request.options.showThinking && intent.needsReasoning
-        ? Math.min(remainingBudget * 0.6, 8000) : 0;
-      const outputBudget = Math.min(remainingBudget - thinkingBudget, 4000);
+      if (this.config.enableDeepSpeed && precisionDecision && moeResult) {
+        // MoQ: اختيار النموذج حسب eigenvalue المهمة
+        modelKey = precisionDecision.profile.modelKey;
+
+        // MoE: تعديل حسب الخبير
+        const expert = moeResult.primaryExpert;
+        if (expert.preferredModel) {
+          // الخبير يفرض نموذجه فقط إذا كانت الدقة المطلوبة تسمح
+          if (precisionDecision.level !== 'ultra_low' && precisionDecision.level !== 'low') {
+            modelKey = expert.preferredModel;
+          }
+        }
+
+        // MoQ: ميزانية التفكير حسب الدقة
+        const remainingBudget = budget.remaining();
+        thinkingBudget = precisionDecision.profile.enableThinking && request.options.showThinking
+          ? Math.min(remainingBudget * 0.6, precisionDecision.profile.thinkingBudget)
+          : 0;
+        outputBudget = Math.min(
+          remainingBudget - thinkingBudget,
+          precisionDecision.profile.maxTokens
+        );
+      } else {
+        modelKey = intent.complexity === 'simple' ? 'claude-haiku' : 'claude-sonnet';
+        const remainingBudget = budget.remaining();
+        thinkingBudget = request.options.showThinking && intent.needsReasoning
+          ? Math.min(remainingBudget * 0.6, 8000) : 0;
+        outputBudget = Math.min(remainingBudget - thinkingBudget, 4000);
+      }
 
       // 3f. استدعاء LLM
       let llmResponse: LLMResponse;
@@ -228,6 +341,20 @@ export class Orchestrator {
       const cost = this.costTracker.calculate(llmResponse);
       cost.requestId = requestId;
       cost.userId = userId;
+
+      // ── DeepSpeed: تسجيل أداء الخبير والدقة ──
+      if (this.config.enableDeepSpeed) {
+        const responseQuality = this.calculateConfidence(llmResponse, gatherResults);
+        if (moeResult) {
+          this.moeRouter.updateExpertQuality(moeResult.primaryExpert.id, responseQuality);
+        }
+        if (precisionDecision) {
+          this.adaptivePrecision.recordPerformance(
+            precisionDecision.level, responseQuality, latencyMs, cost.totalCost
+          );
+        }
+        this.dataEfficiency.advanceCurriculum();
+      }
 
       // Background post-processing
       this.postProcess(
@@ -510,6 +637,19 @@ export class Orchestrator {
     confidence -= markerCount * 0.05;
 
     return Math.max(0.1, Math.min(1.0, confidence));
+  }
+
+  /**
+   * إحصائيات DeepSpeed — للمراقبة والتحسين
+   */
+  getDeepSpeedStats() {
+    return {
+      moe: this.moeRouter.getLoadBalanceStats(),
+      zeroMemory: this.zeroMemory.getStats(),
+      dataEfficiency: this.dataEfficiency.getStats(),
+      compression: this.compressor.getStats(),
+      adaptivePrecision: this.adaptivePrecision.getCostSavingsEstimate(),
+    };
   }
 
   private buildAugmentedContext(
