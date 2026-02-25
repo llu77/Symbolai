@@ -1,0 +1,35 @@
+version: '3.8'
+services:
+  symbol-ai:
+    build: .
+    ports: ["8787:8787"]
+    env_file: .env
+    depends_on: [postgres, redis, qdrant]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8787/api/v1/health"]
+      interval: 30s
+      retries: 3
+
+  postgres:
+    image: postgres:16-alpine
+    ports: ["5432:5432"]
+    environment:
+      POSTGRES_DB: symbol_ai
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes: ["pg_data:/var/lib/postgresql/data"]
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports: ["6333:6333"]
+    volumes: ["qdrant_data:/qdrant/storage"]
+
+volumes:
+  pg_data:
+  qdrant_data:
